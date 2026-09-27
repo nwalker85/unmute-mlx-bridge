@@ -188,7 +188,14 @@ async def test_default_bundle_loader_forwards_configured_codebook_depth(monkeypa
     observed_n_q = None
     observed_cfg_coef = None
 
-    def load_bundle(_hf_repo, _voice_repo, _quantize_bits, n_q=None, cfg_coef=None):
+    def load_bundle(
+        _hf_repo,
+        _voice_repo,
+        _quantize_bits,
+        n_q=None,
+        cfg_coef=None,
+        mlx_cache_limit_mb=None,
+    ):
         nonlocal observed_n_q, observed_cfg_coef
         observed_n_q = n_q
         observed_cfg_coef = cfg_coef

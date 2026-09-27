@@ -114,10 +114,20 @@ class SttServer:
         self._session_lock = asyncio.Lock()
         self._bundle_loader = bundle_loader or (
             lambda: SttModelBundle.load(
-                config.hf_repo, config.quantize_bits, config.asr_delay_in_tokens
+                config.hf_repo,
+                config.quantize_bits,
+                config.asr_delay_in_tokens,
+                mlx_cache_limit_mb=config.mlx_cache_limit_mb,
             )
         )
         self._session_cls = session_cls
+        #: RAV-2057: the session currently holding `_session_lock`, tracked so
+        #: `handle_connection`'s `finally` block can release MLX's Metal
+        #: buffer cache once it ends, regardless of which exit path
+        #: `_run_session` took. `None` whenever no session is active, or when
+        #: `_session_cls` (a test double, e.g. `FakeSession`) has no
+        #: `teardown` method to call.
+        self._active_session: object | None = None
 
     async def load_model(self) -> None:
         start = time.monotonic()
@@ -167,10 +177,21 @@ class SttServer:
             finally:
                 self.health.set_session_active(False)
                 self.metrics.active_sessions.set(0)
+                # RAV-2057: release MLX's Metal buffer cache once this
+                # session ends, regardless of which `_run_session` exit path
+                # was taken. `_active_session` is `None` if `_run_session`
+                # raised before constructing a session at all.
+                session = self._active_session
+                self._active_session = None
+                if session is not None:
+                    teardown = getattr(session, "teardown", None)
+                    if teardown is not None:
+                        teardown()
 
     async def _run_session(self, connection: ServerConnection) -> None:
         assert self.bundle is not None
         session = self._session_cls(bundle=self.bundle, max_steps=self.config.max_steps)
+        self._active_session = session
 
         # Prefer the client-supplied session ID for cross-repo correlation.
         client_sid = extract_client_session_id(connection.request.headers) if connection.request else None

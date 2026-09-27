@@ -151,3 +151,63 @@ def test_tts_default_voice_can_be_overridden(monkeypatch):
         TtsConfig.from_env().default_voice
         == "expresso/ex03-ex01_happy_001_channel1_334s.wav"
     )
+
+
+# RAV-2057: bound MLX's unbounded Metal buffer cache via a shared
+# `UNMUTE_MLX_CACHE_LIMIT_MB` env var, read by both `SttConfig` and
+# `TtsConfig` (each engine runs in its own process, so one shared env var
+# name still yields an independent effective limit per process).
+
+
+def test_stt_mlx_cache_limit_defaults_to_1024mb(monkeypatch):
+    monkeypatch.delenv("UNMUTE_MLX_CACHE_LIMIT_MB", raising=False)
+
+    assert SttConfig.from_env().mlx_cache_limit_mb == 1024
+
+
+def test_stt_mlx_cache_limit_can_be_overridden(monkeypatch):
+    monkeypatch.setenv("UNMUTE_MLX_CACHE_LIMIT_MB", "512")
+
+    assert SttConfig.from_env().mlx_cache_limit_mb == 512
+
+
+def test_tts_mlx_cache_limit_defaults_to_1024mb(monkeypatch):
+    monkeypatch.delenv("UNMUTE_MLX_CACHE_LIMIT_MB", raising=False)
+
+    assert TtsConfig.from_env().mlx_cache_limit_mb == 1024
+
+
+def test_tts_mlx_cache_limit_can_be_overridden(monkeypatch):
+    monkeypatch.setenv("UNMUTE_MLX_CACHE_LIMIT_MB", "2048")
+
+    assert TtsConfig.from_env().mlx_cache_limit_mb == 2048
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "-512"])
+def test_stt_mlx_cache_limit_rejects_non_positive_value(monkeypatch, value):
+    monkeypatch.setenv("UNMUTE_MLX_CACHE_LIMIT_MB", value)
+
+    with pytest.raises(ValueError, match="UNMUTE_MLX_CACHE_LIMIT_MB"):
+        SttConfig.from_env()
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "-512"])
+def test_tts_mlx_cache_limit_rejects_non_positive_value(monkeypatch, value):
+    monkeypatch.setenv("UNMUTE_MLX_CACHE_LIMIT_MB", value)
+
+    with pytest.raises(ValueError, match="UNMUTE_MLX_CACHE_LIMIT_MB"):
+        TtsConfig.from_env()
+
+
+def test_stt_mlx_cache_limit_rejects_unparseable_value_and_names_the_variable(monkeypatch):
+    monkeypatch.setenv("UNMUTE_MLX_CACHE_LIMIT_MB", "not-a-number")
+
+    with pytest.raises(ValueError, match="UNMUTE_MLX_CACHE_LIMIT_MB"):
+        SttConfig.from_env()
+
+
+def test_tts_mlx_cache_limit_rejects_unparseable_value_and_names_the_variable(monkeypatch):
+    monkeypatch.setenv("UNMUTE_MLX_CACHE_LIMIT_MB", "not-a-number")
+
+    with pytest.raises(ValueError, match="UNMUTE_MLX_CACHE_LIMIT_MB"):
+        TtsConfig.from_env()

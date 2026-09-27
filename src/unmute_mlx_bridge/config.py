@@ -41,6 +41,26 @@ def _env_optional_int(name: str) -> int | None:
     return int(value) if value else None
 
 
+def _env_positive_int(name: str, default: int) -> int:
+    """Same rationale as `_env_float` (RAV-1552): a bad value must name the
+    offending environment variable rather than surface a bare `ValueError:
+    invalid literal for int()`. Also rejects a syntactically valid but
+    non-positive value (`0`, a negative number) -- used for
+    `UNMUTE_MLX_CACHE_LIMIT_MB` (RAV-2057), where `0` or negative would be
+    silently nonsensical as a cache-size bound.
+    """
+    value = os.getenv(name)
+    if not value:
+        return default
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a valid integer, got {value!r}") from exc
+    if parsed <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {parsed}")
+    return parsed
+
+
 @dataclass(frozen=True)
 class SttConfig:
     """Runtime configuration for `unmute-mlx-stt`.
@@ -77,6 +97,20 @@ class SttConfig:
     restart is required.  This is intentionally different from the Unmute client
     ``UNMUTE_LOG_TRANSCRIPTS`` flag, which is evaluated at each session start.
     """
+    mlx_cache_limit_mb: int = 1024
+    """Bound on MLX's Metal buffer cache, in megabytes (RAV-2057).
+
+    MLX's buffer cache (checked against the installed mlx 0.26.5) is
+    unbounded by default, so per-frame temporaries of varying shape
+    accumulate for the life of the process -- observed as a 17 GB process
+    footprint on Odin after 3 days serving a 2.4 GB model. Applied via
+    `mx.set_cache_limit`/`mx.set_memory_limit` at model-load time (see
+    `stt/engine.py::SttModelBundle.load`) and released per-session via
+    `mx.clear_cache()` at session teardown (see `stt/engine.py::SttSession.
+    teardown`). Shares its env var name (`UNMUTE_MLX_CACHE_LIMIT_MB`) with
+    `TtsConfig` -- both engines run in separate processes, so one shared
+    knob still gives each its own effective per-process limit.
+    """
 
     @classmethod
     def from_env(cls) -> SttConfig:
@@ -96,6 +130,7 @@ class SttConfig:
             max_recv_queue=_env_int("STT_MAX_RECV_QUEUE", 1024),
             max_input_frame_samples=_env_int("STT_MAX_INPUT_FRAME_SAMPLES", 48_000),
             log_transcripts=os.getenv("STT_LOG_TRANSCRIPTS", "").lower() in ("1", "true", "yes"),
+            mlx_cache_limit_mb=_env_positive_int("UNMUTE_MLX_CACHE_LIMIT_MB", 1024),
         )
 
 
@@ -144,6 +179,13 @@ class TtsConfig:
     environment variable after the process starts has no effect; a process
     restart is required.  This is intentionally different from the Unmute client
     ``UNMUTE_LOG_TRANSCRIPTS`` flag, which is evaluated at each session start.
+    """
+    mlx_cache_limit_mb: int = 1024
+    """Bound on MLX's Metal buffer cache, in megabytes (RAV-2057). See
+    `SttConfig.mlx_cache_limit_mb` for the full rationale and the shared
+    `UNMUTE_MLX_CACHE_LIMIT_MB` env var; applied via `tts/engine.py::
+    TtsModelBundle.load` and released via `tts/engine.py::TtsSession.
+    teardown`.
     """
 
     @classmethod
@@ -219,4 +261,5 @@ class TtsConfig:
             max_buffered_chars=max_buffered_chars,
             max_buffered_audio_seconds=max_buffered_audio_seconds,
             log_transcripts=os.getenv("TTS_LOG_TRANSCRIPTS", "").lower() in ("1", "true", "yes"),
+            mlx_cache_limit_mb=_env_positive_int("UNMUTE_MLX_CACHE_LIMIT_MB", 1024),
         )

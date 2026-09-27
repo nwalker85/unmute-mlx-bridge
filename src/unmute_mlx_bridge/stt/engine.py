@@ -101,10 +101,19 @@ class SttModelBundle:
         hf_repo: str,
         quantize_bits: int | None = None,
         asr_delay_in_tokens: int | None = None,
+        mlx_cache_limit_mb: int = 1024,
     ) -> SttModelBundle:
         import mlx.core as mx
         import mlx.nn as nn
         from moshi_mlx import models
+
+        from unmute_mlx_bridge.mlx_cache import apply_mlx_cache_limit
+
+        # Bound MLX's unbounded Metal buffer cache before any weights are
+        # loaded (RAV-2057): otherwise per-frame temporaries of varying shape
+        # accumulate for the life of the process (observed as a 17 GB
+        # footprint on Odin for this 2.4 GB model after 3 days).
+        apply_mlx_cache_limit(mlx_cache_limit_mb, component="stt")
 
         logger.info("stt: downloading config for %s", hf_repo)
         config_path = hf_hub_download(hf_repo, "config.json")
@@ -207,6 +216,18 @@ class SttSession:
             audio_sampler=Sampler(top_k=250, temp=0.8),
             check=False,
         )
+
+    def teardown(self) -> None:
+        """Release MLX's Metal buffer cache once this session's connection
+        closes (RAV-2057): called from `stt/server.py::SttServer.
+        handle_connection`'s `finally` block. MLX's buffer cache is unbounded
+        by default, so without this the cache built up while inferring this
+        session's audio would otherwise persist for the life of the process
+        instead of just for the life of the session.
+        """
+        import mlx.core as mx
+
+        mx.clear_cache()
 
     def push_marker(self, marker_id: int) -> None:
         """Schedule a `Marker` echo once all audio submitted before it has crossed

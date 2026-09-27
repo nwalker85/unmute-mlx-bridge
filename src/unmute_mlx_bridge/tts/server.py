@@ -382,9 +382,16 @@ class TtsServer:
                 config.quantize_bits,
                 n_q=config.n_q,
                 cfg_coef=config.cfg_coef,
+                mlx_cache_limit_mb=config.mlx_cache_limit_mb,
             )
         )
         self._session_cls = session_cls
+        #: RAV-2057: same rationale and shape as `SttServer._active_session`
+        #: (`stt/server.py`) -- tracked here (rather than in
+        #: `_run_session_inner`, several calls deep) so `handle_connection`'s
+        #: existing `finally` block can release MLX's Metal buffer cache once
+        #: the session ends, regardless of exit path.
+        self._active_session: object | None = None
         self._voice_resolver = voice_resolver or (
             lambda bundle, voice: bundle.resolve_voice(voice)
         )
@@ -559,6 +566,14 @@ class TtsServer:
             finally:
                 self.health.set_session_active(False)
                 self.metrics.active_sessions.set(0)
+                # RAV-2057: same rationale as `SttServer.handle_connection`'s
+                # equivalent block.
+                session = self._active_session
+                self._active_session = None
+                if session is not None:
+                    teardown = getattr(session, "teardown", None)
+                    if teardown is not None:
+                        teardown()
 
     async def _run_session(self, connection: ServerConnection, query: TtsStreamingQuery) -> None:
         assert self.bundle is not None
@@ -701,6 +716,7 @@ class TtsServer:
             )
             await connection.close()
             return
+        self._active_session = session
 
         first_text_at: float | None = None
         first_output_sent = False

@@ -79,12 +79,19 @@ class TtsModelBundle:
         quantize_bits: int | None = None,
         n_q: int = 24,
         cfg_coef: float = 2.0,
+        mlx_cache_limit_mb: int = 1024,
     ) -> TtsModelBundle:
         import mlx.core as mx
         import mlx.nn as nn
         from moshi_mlx import models
         from moshi_mlx.models.tts import TTSModel
         from moshi_mlx.utils.loaders import hf_get
+
+        from unmute_mlx_bridge.mlx_cache import apply_mlx_cache_limit
+
+        # Same rationale as `stt/engine.py::SttModelBundle.load` (RAV-2057):
+        # bound MLX's unbounded Metal buffer cache before any weights load.
+        apply_mlx_cache_limit(mlx_cache_limit_mb, component="tts")
 
         logger.info("tts: downloading config for %s", hf_repo)
         raw_config_path = hf_get("config.json", hf_repo)
@@ -487,6 +494,16 @@ class TtsSession:
             raise VoiceEmbeddingError(
                 "could not apply voice embedding conditioning"
             ) from exc
+
+    def teardown(self) -> None:
+        """Release MLX's Metal buffer cache once this session's connection
+        closes (RAV-2057). Same rationale as `stt/engine.py::SttSession.
+        teardown`; called from `tts/server.py::TtsServer.handle_connection`'s
+        `finally` block via `self._active_session`.
+        """
+        import mlx.core as mx
+
+        mx.clear_cache()
 
     def push_text(self, text: str) -> list[TtsStepEvent]:
         return list(self.stream_text(text))

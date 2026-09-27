@@ -620,6 +620,12 @@ def _install_fake_bundle_load_modules(
     mlx_package.__path__ = []
     mlx_core = types.ModuleType("mlx.core")
     mlx_core.bfloat16 = object()
+    # RAV-2057: `TtsModelBundle.load` now calls `apply_mlx_cache_limit`
+    # (`mlx_cache.py`) before any weights load, which needs this on whatever
+    # `mlx.core` module resolves at import time. `apply_mlx_cache_limit`
+    # deliberately never calls `set_memory_limit` (see `mlx_cache.py`'s
+    # docstring), so no stub for it is needed here.
+    mlx_core.set_cache_limit = lambda _limit: 0
     mlx_nn = types.ModuleType("mlx.nn")
     mlx_nn.quantize = lambda *_args, **_kwargs: None
     mlx_package.core = mlx_core
