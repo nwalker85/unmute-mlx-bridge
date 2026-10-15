@@ -659,6 +659,29 @@ class ServiceHealth:
             }
 
 
+class LabeledCounterWrapper:
+    """Counter wrapper that allows both direct `.inc()` (using default `reason="busy"`)
+    and `.labels(reason=...).inc()` for metrics with labels, maintaining backward
+    compatibility.
+    """
+
+    def __init__(
+        self, counter: Counter, label_key: str = "reason", default_value: str = "busy"
+    ) -> None:
+        self._counter = counter
+        self._label_key = label_key
+        self._default_value = default_value
+
+    def labels(self, **kwargs):
+        return self._counter.labels(**kwargs)
+
+    def inc(self, amount: float = 1) -> None:
+        self._counter.labels(**{self._label_key: self._default_value}).inc(amount)
+
+    def __getattr__(self, name: str):
+        return getattr(self._counter, name)
+
+
 @dataclass
 class Metrics:
     """Prometheus collectors. One instance per process (own registry, so STT and
@@ -670,6 +693,8 @@ class Metrics:
     # --- core session counters ---
     model_load_seconds: Gauge = field(init=False)
     active_sessions: Gauge = field(init=False)
+    stepping_sessions: Gauge = field(init=False)
+    scheduler_lag_seconds: Gauge = field(init=False)
     rejected_sessions: Counter = field(init=False)
     protocol_errors: Counter = field(init=False)
     cancellations: Counter = field(init=False)
@@ -724,11 +749,23 @@ class Metrics:
             "Currently admitted WebSocket sessions",
             registry=self.registry,
         )
-        self.rejected_sessions = Counter(
-            "bridge_rejected_sessions_total",
-            "Sessions rejected because a slot was already in use",
+        self.stepping_sessions = Gauge(
+            "bridge_stepping_sessions",
+            "Currently stepping WebSocket sessions (with audio queued)",
             registry=self.registry,
         )
+        self.scheduler_lag_seconds = Gauge(
+            "bridge_scheduler_lag_seconds",
+            "Scheduler lag behind real time in seconds",
+            registry=self.registry,
+        )
+        _raw_rejected = Counter(
+            "bridge_rejected_sessions_total",
+            "Sessions rejected by reason",
+            labelnames=("reason",),
+            registry=self.registry,
+        )
+        self.rejected_sessions = LabeledCounterWrapper(_raw_rejected)  # type: ignore[assignment]
         self.protocol_errors = Counter(
             "bridge_protocol_errors_total",
             "Malformed or unsupported client frames",

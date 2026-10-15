@@ -184,14 +184,17 @@ class SttModelBundle:
 @dataclass
 class SttSession:
     """Per-connection generation state. Cheap to create; the expensive weights live
-    in the shared `SttModelBundle`. Only one session is ever active at a time in
-    this project's first release (see design doc §Process Architecture), so it is
-    safe to reset the shared `Mimi` tokenizer's streaming state here.
+    in the shared `SttModelBundle`. Each session owns its own Mimi streaming state
+    (referencing the shared weights without copying), its own LM KV caches, and
+    its own `LmGen`.
     """
 
     bundle: SttModelBundle
     max_steps: int
     gen: models.LmGen = field(init=False)
+    mimi: models.mimi.Mimi = field(init=False)
+    transformer_cache: list = field(init=False)
+    depformer_cache: list = field(init=False)
     _buffer: list[float] = field(default_factory=list, init=False)
     _word_tokens: list[int] = field(default_factory=list, init=False)
     _unended_word: bool = field(default=False, init=False)
@@ -201,32 +204,52 @@ class SttSession:
     _pending_markers: list[tuple[int, int]] = field(default_factory=list, init=False)
 
     def __post_init__(self) -> None:
-        from moshi_mlx import models
-        from moshi_mlx.utils.sampling import Sampler
+        if hasattr(self.bundle, "mimi") and hasattr(self.bundle, "lm"):
+            from moshi_mlx import models
+            from moshi_mlx.utils.sampling import Sampler
 
-        self.bundle.mimi.reset_all()
-        for cache_entry in self.bundle.lm.transformer_cache:
-            cache_entry.reset()
-        for cache_entry in getattr(self.bundle.lm, "depformer_cache", []):
-            cache_entry.reset()
-        self.gen = models.LmGen(
-            model=self.bundle.lm,
-            max_steps=self.max_steps,
-            text_sampler=Sampler(top_k=25, temp=0.0),
-            audio_sampler=Sampler(top_k=250, temp=0.8),
-            check=False,
-        )
+            # Per-session Mimi instance referencing shared parameter arrays (zero copy)
+            self.mimi = models.mimi.Mimi(self.bundle.mimi.cfg)
+            self.mimi.update(self.bundle.mimi.parameters())
+            for _, mod in self.mimi.named_modules():
+                if hasattr(mod, "update_in_place"):
+                    mod.update_in_place()
+
+            # Per-session LM KV caches
+            self.transformer_cache = self.bundle.lm.transformer.make_rot_cache()
+            if hasattr(self.bundle.lm, "depformer") and len(self.bundle.lm.depformer.slices) > 0:
+                self.depformer_cache = self.bundle.lm.depformer.slices[0].transformer.make_cache()
+            else:
+                self.depformer_cache = []
+
+            # Per-session token generator
+            self.gen = models.LmGen(
+                model=self.bundle.lm,
+                max_steps=self.max_steps,
+                text_sampler=Sampler(top_k=25, temp=0.0),
+                audio_sampler=Sampler(top_k=250, temp=0.8),
+                check=False,
+            )
+        else:
+            self.mimi = getattr(self.bundle, "mimi", None)
+            self.transformer_cache = []
+            self.depformer_cache = []
+            self.gen = getattr(self.bundle, "gen", None)
 
     def teardown(self) -> None:
-        """Release MLX's Metal buffer cache once this session's connection
-        closes (RAV-2057): called from `stt/server.py::SttServer.
-        handle_connection`'s `finally` block. MLX's buffer cache is unbounded
-        by default, so without this the cache built up while inferring this
-        session's audio would otherwise persist for the life of the process
-        instead of just for the life of the session.
+        """Release per-session caches and free MLX's Metal buffer cache once
+        this session closes (RAV-2057).
         """
         import mlx.core as mx
 
+        if hasattr(self, "transformer_cache"):
+            self.transformer_cache = []
+        if hasattr(self, "depformer_cache"):
+            self.depformer_cache = []
+        if hasattr(self, "mimi"):
+            self.mimi = None  # type: ignore[assignment]
+        if hasattr(self, "gen"):
+            self.gen = None  # type: ignore[assignment]
         mx.clear_cache()
 
     def push_marker(self, marker_id: int) -> None:
@@ -235,6 +258,10 @@ class SttSession:
         """
         target_item_step = self._item_step_idx + self.bundle.asr_delay_in_tokens
         self._pending_markers.append((target_item_step, marker_id))
+
+    def step_frame(self, frame: list[float]) -> list[SttStepEvent]:
+        """Step exactly one 1920-sample frame through the model."""
+        return self._step(frame)
 
     def push_audio(self, pcm: list[float]) -> list[SttStepEvent]:
         """Buffer arbitrary-length PCM and run one model step per complete
@@ -255,8 +282,12 @@ class SttSession:
                 f"reached max_steps={self.gen.max_steps}; reconnect to start a fresh session"
             )
 
+        # Point shared LM to this session's KV cache
+        self.bundle.lm.transformer_cache = self.transformer_cache
+        self.bundle.lm.depformer_cache = self.depformer_cache
+
         block = mx.array(frame, dtype=mx.float32).reshape(1, 1, FRAME_SIZE)
-        audio_tokens = self.bundle.mimi.encode_step(block).transpose(0, 2, 1)
+        audio_tokens = self.mimi.encode_step(block).transpose(0, 2, 1)
         text_token_arr, vad_heads = self.gen.step_with_extra_heads(audio_tokens[0])
         text_token = int(text_token_arr[0].item())
         self._model_step_idx += 1

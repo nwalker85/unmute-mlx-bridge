@@ -90,10 +90,51 @@ async def _send_rejection(connection: ServerConnection, message: SttErrorMessage
         pass
 
 
+import collections
+
+class SessionContext:
+    """Tracks state and queues for one admitted STT WebSocket session."""
+
+    def __init__(
+        self,
+        session_id: str,
+        session: SttSession | object,
+        correlation_ctx: CorrelationContext,
+        otel_ctx: object | None,
+        client_supplied: bool = False,
+    ) -> None:
+        self.session_id = session_id
+        self.session = session
+        self.correlation_ctx = correlation_ctx
+        self.otel_ctx = otel_ctx
+        self.client_supplied = client_supplied
+        self.audio_frames: collections.deque[tuple[list[float], float]] = collections.deque()
+        self.pcm_buffer: list[float] = []
+        self.events_queue: asyncio.Queue[list[SttStepEvent] | Exception | None] = asyncio.Queue()
+        self.first_audio_at: float | None = None
+        self.first_output_sent: bool = False
+        self.total_step_elapsed: float = 0.0
+        self.total_audio_seconds: float = 0.0
+        self.step_count: int = 0
+        self.is_active_stepping: bool = False
+        self.closed: bool = False
+
+    def has_frame(self) -> bool:
+        return len(self.audio_frames) > 0
+
+    def pop_frame(self) -> tuple[list[float], float]:
+        return self.audio_frames.popleft()
+
+    def step_frame(self, frame: list[float]) -> list[SttStepEvent]:
+        step_fn = getattr(self.session, "step_frame", None)
+        if step_fn is not None:
+            return step_fn(frame)
+        return self.session.push_audio(frame)  # type: ignore[union-attr]
+
+
 class SttServer:
-    """Owns the shared model bundle, the single-session admission lock, and the
-    per-connection protocol loop. Split out from module-level functions so tests
-    can construct one with a fake bundle factory.
+    """Owns the shared model bundle, multi-session admission control, and the
+    round-robin step scheduler for streaming STT.
     """
 
     def __init__(
@@ -111,7 +152,6 @@ class SttServer:
         self.health = ServiceHealth()
         self.metrics = Metrics()
         self.bundle: SttModelBundle | None = None
-        self._session_lock = asyncio.Lock()
         self._bundle_loader = bundle_loader or (
             lambda: SttModelBundle.load(
                 config.hf_repo,
@@ -121,13 +161,73 @@ class SttServer:
             )
         )
         self._session_cls = session_cls
-        #: RAV-2057: the session currently holding `_session_lock`, tracked so
-        #: `handle_connection`'s `finally` block can release MLX's Metal
-        #: buffer cache once it ends, regardless of which exit path
-        #: `_run_session` took. `None` whenever no session is active, or when
-        #: `_session_cls` (a test double, e.g. `FakeSession`) has no
-        #: `teardown` method to call.
-        self._active_session: object | None = None
+        self._sessions: dict[str, SessionContext] = {}
+        self._sessions_lock = asyncio.Lock()
+        self._active_stepping_sessions: set[str] = set()
+        self._frame_notify = asyncio.Event()
+        self._rr_idx = 0
+        self._running = True
+        self._scheduler_task: asyncio.Task[None] | None = None
+
+    def _ensure_scheduler_started(self) -> None:
+        if self._scheduler_task is None or self._scheduler_task.done():
+            self._scheduler_task = asyncio.create_task(self._scheduler_loop())
+
+    async def _scheduler_loop(self) -> None:
+        while self._running:
+            ready_sessions = [
+                s for s in list(self._sessions.values())
+                if not s.closed and s.has_frame()
+            ]
+
+            if not ready_sessions:
+                self.metrics.stepping_sessions.set(0)
+                self.metrics.scheduler_lag_seconds.set(0.0)
+                try:
+                    await self._frame_notify.wait()
+                    self._frame_notify.clear()
+                except asyncio.CancelledError:
+                    break
+                continue
+
+            self.metrics.stepping_sessions.set(len(ready_sessions))
+
+            self._rr_idx = self._rr_idx % len(ready_sessions)
+            session_ctx = ready_sessions[self._rr_idx]
+            self._rr_idx = (self._rr_idx + 1) % len(ready_sessions)
+
+            frame, arrival_time = session_ctx.pop_frame()
+            now = time.monotonic()
+            frame_duration = len(frame) / 24_000
+            lag = max(0.0, now - (arrival_time + frame_duration))
+            self.metrics.scheduler_lag_seconds.set(lag)
+
+            # Step frame in worker thread (serialized MLX execution)
+            step_start = time.monotonic()
+            try:
+                events = await asyncio.to_thread(session_ctx.step_frame, frame)
+            except Exception as exc:
+                await session_ctx.events_queue.put(exc)
+                continue
+
+            step_elapsed = time.monotonic() - step_start
+            rtf = step_elapsed / frame_duration if frame_duration > 0 else 0.0
+
+            self.metrics.inference_step_seconds.observe(step_elapsed)
+            self.metrics.inference_step_rtf.observe(rtf)
+            session_ctx.total_step_elapsed += step_elapsed
+            session_ctx.total_audio_seconds += frame_duration
+            session_ctx.step_count += 1
+
+            # If this session's buffers have completely drained, release stepping slot
+            if len(session_ctx.audio_frames) == 0 and len(session_ctx.pcm_buffer) == 0:
+                self._active_stepping_sessions.discard(session_ctx.session_id)
+                session_ctx.is_active_stepping = False
+
+            await session_ctx.events_queue.put(events)
+
+            total_pending = sum(len(s.audio_frames) for s in self._sessions.values())
+            self.metrics.stt_inference_frames_active.set(total_pending)
 
     async def load_model(self) -> None:
         start = time.monotonic()
@@ -137,18 +237,16 @@ class SttServer:
             self.metrics.model_load_seconds.set(time.monotonic() - start)
             self.metrics.stt_recv_queue_bound.set(self.config.max_recv_queue)
             logger.info("stt: model ready in %.1fs", time.monotonic() - start)
+            self._ensure_scheduler_started()
         except Exception:
             logger.exception("stt: model load failed")
             self.health.mark_load_failed("model load failed, see logs")
             raise
 
     async def handle_connection(self, connection: ServerConnection) -> None:
+        self._ensure_scheduler_started()
+
         if self.bundle is None:
-            # Distinguish "still loading" from "load already failed"
-            # (RAV-1552 B4): mirrors `tts/server.py::handle_connection`'s
-            # same fix -- see its comment and README.md's "If model load
-            # fails" section for the documented rationale for staying up and
-            # serving health probes rather than exiting.
             self.metrics.stt_rejected_sessions_by_reason.labels(reason="loading").inc()
             if self.health.model_load_error is not None:
                 await _send_rejection(
@@ -161,202 +259,203 @@ class SttServer:
             await connection.close()
             return
 
-        if self._session_lock.locked():
-            self.metrics.rejected_sessions.inc()
-            await connection.send(pack_message(SttErrorMessage(message="no free channels")))
-            await connection.close()
-            return
+        async with self._sessions_lock:
+            if len(self._sessions) >= self.config.max_sessions:
+                self.metrics.rejected_sessions.labels(reason="max_sessions").inc()
+                await connection.send(pack_message(SttErrorMessage(message="no free channels")))
+                await connection.close()
+                return
 
-        async with self._session_lock:
+            client_sid = extract_client_session_id(connection.request.headers) if connection.request else None
+            client_cid = extract_client_conversation_id(connection.request.headers) if connection.request else None
+            ctx = CorrelationContext(
+                session_id=client_sid,
+                conversation_id=client_cid,
+            ) if client_sid else CorrelationContext(conversation_id=client_cid)
+
+            session = self._session_cls(bundle=self.bundle, max_steps=self.config.max_steps)
+            session_ctx = SessionContext(
+                session_id=ctx.session_id,
+                session=session,
+                correlation_ctx=ctx,
+                otel_ctx=extract_otel_context(connection.request.headers) if connection.request else None,
+                client_supplied=client_sid is not None,
+            )
+            self._sessions[ctx.session_id] = session_ctx
             self.health.set_session_active(True)
-            self.metrics.active_sessions.set(1)
-            try:
-                await self._run_session(connection)
-            except ConnectionClosed:
-                self.metrics.cancellations.inc()
-            finally:
-                self.health.set_session_active(False)
-                self.metrics.active_sessions.set(0)
-                # RAV-2057: release MLX's Metal buffer cache once this
-                # session ends, regardless of which `_run_session` exit path
-                # was taken. `_active_session` is `None` if `_run_session`
-                # raised before constructing a session at all.
-                session = self._active_session
-                self._active_session = None
-                if session is not None:
-                    teardown = getattr(session, "teardown", None)
-                    if teardown is not None:
-                        teardown()
+            self.metrics.active_sessions.set(len(self._sessions))
 
-    async def _run_session(self, connection: ServerConnection) -> None:
-        assert self.bundle is not None
-        session = self._session_cls(bundle=self.bundle, max_steps=self.config.max_steps)
-        self._active_session = session
+        try:
+            await self._run_session(connection, session_ctx)
+        except ConnectionClosed:
+            self.metrics.cancellations.inc()
+        finally:
+            async with self._sessions_lock:
+                session_ctx.closed = True
+                self._sessions.pop(session_ctx.session_id, None)
+                self._active_stepping_sessions.discard(session_ctx.session_id)
+                self.metrics.active_sessions.set(len(self._sessions))
+                if len(self._sessions) == 0:
+                    self.health.set_session_active(False)
+                    self.metrics.stepping_sessions.set(0)
+                    self.metrics.scheduler_lag_seconds.set(0.0)
 
-        # Prefer the client-supplied session ID for cross-repo correlation.
-        client_sid = extract_client_session_id(connection.request.headers) if connection.request else None
-        client_cid = extract_client_conversation_id(connection.request.headers) if connection.request else None
-        ctx = CorrelationContext(
-            session_id=client_sid,
-            conversation_id=client_cid,
-        ) if client_sid else CorrelationContext(conversation_id=client_cid)
+            # Signal writer task to stop
+            await session_ctx.events_queue.put(None)
+            self._frame_notify.set()
 
-        tracer = get_tracer()
-        # Extract W3C traceparent/tracestate explicitly from WebSocket upgrade headers.
-        # The OTEL SDK does not automatically propagate context through WebSocket handshakes.
-        otel_ctx = extract_otel_context(connection.request.headers) if connection.request else None
-        await connection.send(pack_message(SttReadyMessage()))
-        logger.info(
-            "stt: session started",
-            extra={
-                "event": "stt_session_start",
-                "session_id": ctx.session_id,
-                "conversation_id": ctx.conversation_id,
-                "client_supplied": client_sid is not None,
-            },
-        )
+            # Teardown session and clear MLX buffer cache
+            teardown = getattr(session_ctx.session, "teardown", None)
+            if teardown is not None:
+                teardown()
 
-        first_audio_at: float | None = None
-        first_output_sent = False
-        pending_audio_frames = 0
-
-        with tracer.start_as_current_span(
-            "stt.session",
-            context=otel_ctx,
-            attributes={
-                "session.id": ctx.session_id,
-                **({} if ctx.conversation_id is None else {"conversation.id": ctx.conversation_id}),
-            },
-        ):
-            async for raw in connection:
-                if not isinstance(raw, (bytes, bytearray)):
-                    continue  # Text frames are not part of this protocol; ignore.
-                try:
-                    data = unpack_message(raw)
-                    message = SttClientMessageAdapter.validate_python(data)
-                except Exception:
-                    # Never interpolate the exception into the client-facing
-                    # message (RAV-1552 B1, same fix as `tts/server.py`'s
-                    # identical malformed-frame handler): a msgpack-unpack
-                    # failure or a pydantic `ValidationError` has no safe
-                    # subset to select from a generic `Exception`. The full
-                    # detail is always logged.
-                    self.metrics.protocol_errors.inc()
-                    logger.exception("stt: malformed client frame")
+    async def _session_writer(
+        self, connection: ServerConnection, sctx: SessionContext
+    ) -> None:
+        try:
+            while True:
+                item = await sctx.events_queue.get()
+                if item is None:
+                    break
+                if isinstance(item, ConnectionClosed):
+                    self.metrics.cancellations.inc()
+                    break
+                if isinstance(item, GenerationLengthLimitError):
+                    self.metrics.stt_generation_failures.labels(reason="length_limit").inc()
                     await connection.send(
-                        pack_message(SttErrorMessage(message="malformed frame"))
+                        pack_message(SttErrorMessage(message=_LENGTH_LIMIT_MESSAGE))
                     )
-                    continue
+                    await connection.close()
+                    break
+                if isinstance(item, Exception):
+                    self.metrics.stt_generation_failures.labels(reason="generation").inc()
+                    logger.exception("stt: generation failed")
+                    await connection.send(
+                        pack_message(SttErrorMessage(message="speech recognition failed"))
+                    )
+                    await connection.close()
+                    break
 
-                if message.type == "Marker":
-                    marker: SttMarkerMessage = message  # type: ignore[assignment]
-                    session.push_marker(marker.id)
-                    events: list[SttStepEvent] = []
-                else:  # Audio
-                    n_samples = len(message.pcm)
-                    if n_samples > self.config.max_input_frame_samples:
-                        self.metrics.stt_oversized_frames_total.inc()
-                        logger.warning(
-                            "stt: oversized audio frame rejected",
-                            extra={
-                                "event": "stt_oversized_frame",
-                                "session_id": ctx.session_id,
-                                "n_samples": n_samples,
-                                "limit": self.config.max_input_frame_samples,
-                            },
-                        )
-                        await connection.send(
-                            pack_message(SttErrorMessage(
-                                message=(
-                                    f"audio frame too large: {n_samples} samples "
-                                    f"(limit {self.config.max_input_frame_samples})"
-                                )
-                            ))
-                        )
-                        continue
-
-                    if first_audio_at is None:
-                        first_audio_at = time.monotonic()
-                    audio_seconds = n_samples / 24_000
-                    self.metrics.input_audio_seconds.inc(audio_seconds)
-
-                    pending_audio_frames += max(1, n_samples // FRAME_SIZE)
-                    self.metrics.stt_inference_frames_active.set(pending_audio_frames)
-
-                    step_start = time.monotonic()
-                    try:
-                        events = await asyncio.to_thread(session.push_audio, message.pcm)
-                    except ConnectionClosed:
-                        # Symmetry with the TTS call sites (RAV-1552 S5): a
-                        # bare `except Exception:` here would swallow
-                        # `ConnectionClosed` instead of letting it propagate
-                        # to `handle_connection`'s own `except
-                        # ConnectionClosed:` (which counts it as a
-                        # cancellation), even though `push_audio` itself has
-                        # no reason to raise this -- it is defense in depth,
-                        # not a fix for an observed crash.
-                        raise
-                    except GenerationLengthLimitError:
-                        # A legitimate terminal condition, not a crash
-                        # (RAV-1552 S2): reported under its own metric label
-                        # and message, distinct from an unexpected generation
-                        # failure.
-                        self.metrics.stt_generation_failures.labels(
-                            reason="length_limit"
-                        ).inc()
-                        await connection.send(
-                            pack_message(SttErrorMessage(message=_LENGTH_LIMIT_MESSAGE))
-                        )
-                        await connection.close()
-                        return
-                    except Exception:
-                        # A generation failure here has no generator/stream
-                        # boundary to cross (unlike TTS) -- it would otherwise
-                        # propagate straight out of `_run_session`, uncaught by
-                        # `handle_connection`'s `except ConnectionClosed:`, and
-                        # close the socket abruptly with no protocol Error
-                        # (RAV-1552).
-                        self.metrics.stt_generation_failures.labels(
-                            reason="generation"
-                        ).inc()
-                        logger.exception("stt: generation failed")
-                        await connection.send(
-                            pack_message(
-                                SttErrorMessage(message="speech recognition failed")
-                            )
-                        )
-                        await connection.close()
-                        return
-                    step_elapsed = time.monotonic() - step_start
-
-                    n_frames = max(1, n_samples // FRAME_SIZE)
-                    pending_audio_frames = max(0, pending_audio_frames - n_frames)
-                    self.metrics.stt_inference_frames_active.set(pending_audio_frames)
-
-                    # Fix the dead inference_step_seconds metric: observe per-frame estimate.
-                    per_frame_s = step_elapsed / n_frames
-                    for _ in range(n_frames):
-                        self.metrics.inference_step_seconds.observe(per_frame_s)
-                    self.metrics.inference_step_batch_frames.observe(n_frames)
-                    if audio_seconds > 0:
-                        self.metrics.inference_step_rtf.observe(step_elapsed / audio_seconds)
-
+                events: list[SttStepEvent] = item
                 for event in events:
-                    if not first_output_sent and event.kind in ("word", "step") and first_audio_at:
-                        first_output_sent = True
+                    if not sctx.first_output_sent and event.kind in ("word", "step") and sctx.first_audio_at:
+                        sctx.first_output_sent = True
                         self.metrics.time_to_first_output_seconds.observe(
-                            time.monotonic() - first_audio_at
+                            time.monotonic() - sctx.first_audio_at
                         )
                     if event.kind == "word":
                         word_extra: dict[str, object] = {
                             "event": "stt_word",
-                            "session_id": ctx.session_id,
+                            "session_id": sctx.session_id,
                             "start_time": event.start_time,
                         }
                         if self.config.log_transcripts:
                             word_extra["text"] = event.text
                         logger.info("stt: word recognized", extra=word_extra)
                     await connection.send(pack_message(_event_to_message(event)))
+        except ConnectionClosed:
+            self.metrics.cancellations.inc()
+
+    async def _run_session(self, connection: ServerConnection, sctx: SessionContext) -> None:
+        await connection.send(pack_message(SttReadyMessage()))
+        logger.info(
+            "stt: session started",
+            extra={
+                "event": "stt_session_start",
+                "session_id": sctx.session_id,
+                "conversation_id": sctx.correlation_ctx.conversation_id,
+                "client_supplied": sctx.client_supplied,
+            },
+        )
+
+        tracer = get_tracer()
+        with tracer.start_as_current_span(
+            "stt.session",
+            context=sctx.otel_ctx,
+            attributes={
+                "session.id": sctx.session_id,
+                **({} if sctx.correlation_ctx.conversation_id is None else {"conversation.id": sctx.correlation_ctx.conversation_id}),
+            },
+        ):
+            writer_task = asyncio.create_task(self._session_writer(connection, sctx))
+            try:
+                async for raw in connection:
+                    if not isinstance(raw, (bytes, bytearray)):
+                        continue  # Text frames are not part of this protocol; ignore.
+                    try:
+                        data = unpack_message(raw)
+                        message = SttClientMessageAdapter.validate_python(data)
+                    except Exception:
+                        self.metrics.protocol_errors.inc()
+                        logger.exception("stt: malformed client frame")
+                        await connection.send(
+                            pack_message(SttErrorMessage(message="malformed frame"))
+                        )
+                        continue
+
+                    if message.type == "Marker":
+                        marker: SttMarkerMessage = message  # type: ignore[assignment]
+                        sctx.session.push_marker(marker.id)
+                    else:  # Audio
+                        n_samples = len(message.pcm)
+                        if n_samples > self.config.max_input_frame_samples:
+                            self.metrics.stt_oversized_frames_total.inc()
+                            logger.warning(
+                                "stt: oversized audio frame rejected",
+                                extra={
+                                    "event": "stt_oversized_frame",
+                                    "session_id": sctx.session_id,
+                                    "n_samples": n_samples,
+                                    "limit": self.config.max_input_frame_samples,
+                                },
+                            )
+                            await connection.send(
+                                pack_message(SttErrorMessage(
+                                    message=(
+                                        f"audio frame too large: {n_samples} samples "
+                                        f"(limit {self.config.max_input_frame_samples})"
+                                    )
+                                ))
+                            )
+                            continue
+
+                        # Check admission for active stepping sessions
+                        if not sctx.is_active_stepping:
+                            async with self._sessions_lock:
+                                if len(self._active_stepping_sessions) >= self.config.max_active:
+                                    self.metrics.rejected_sessions.labels(reason="max_active").inc()
+                                    await connection.send(
+                                        pack_message(SttErrorMessage(message="no free channels"))
+                                    )
+                                    await connection.close()
+                                    return
+                                self._active_stepping_sessions.add(sctx.session_id)
+                                sctx.is_active_stepping = True
+
+                        if sctx.first_audio_at is None:
+                            sctx.first_audio_at = time.monotonic()
+                        audio_seconds = n_samples / 24_000
+                        self.metrics.input_audio_seconds.inc(audio_seconds)
+
+                        sctx.pcm_buffer.extend(message.pcm)
+                        now = time.monotonic()
+                        added_frames = 0
+                        while len(sctx.pcm_buffer) >= FRAME_SIZE:
+                            frame = sctx.pcm_buffer[:FRAME_SIZE]
+                            sctx.pcm_buffer = sctx.pcm_buffer[FRAME_SIZE:]
+                            sctx.audio_frames.append((frame, now))
+                            added_frames += 1
+
+                        if added_frames > 0:
+                            total_pending = sum(len(s.audio_frames) for s in self._sessions.values())
+                            self.metrics.stt_inference_frames_active.set(total_pending)
+                            self._frame_notify.set()
+            finally:
+                writer_task.cancel()
+                try:
+                    await writer_task
+                except asyncio.CancelledError:
+                    pass
 
 
 async def _serve(config: SttConfig) -> None:

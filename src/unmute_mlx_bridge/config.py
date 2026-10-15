@@ -111,6 +111,10 @@ class SttConfig:
     `TtsConfig` -- both engines run in separate processes, so one shared
     knob still gives each its own effective per-process limit.
     """
+    max_sessions: int = 4
+    """Maximum concurrent WebSocket sessions admitted before rejecting with 'no free channels'."""
+    max_active: int = 2
+    """Maximum sessions stepping at once (with audio queued). Derived from measured RTF."""
 
     @classmethod
     def from_env(cls) -> SttConfig:
@@ -131,6 +135,8 @@ class SttConfig:
             max_input_frame_samples=_env_int("STT_MAX_INPUT_FRAME_SAMPLES", 48_000),
             log_transcripts=os.getenv("STT_LOG_TRANSCRIPTS", "").lower() in ("1", "true", "yes"),
             mlx_cache_limit_mb=_env_positive_int("UNMUTE_MLX_CACHE_LIMIT_MB", 1024),
+            max_sessions=_env_positive_int("STT_MAX_SESSIONS", 4),
+            max_active=_env_positive_int("STT_MAX_ACTIVE", 2),
         )
 
 

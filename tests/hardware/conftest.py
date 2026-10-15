@@ -65,6 +65,42 @@ def spoken_fixture(tmp_path_factory) -> tuple[Path, str]:
     return wav_path, text
 
 
+@pytest.fixture(scope="session")
+def second_spoken_fixture(tmp_path_factory) -> tuple[Path, str]:
+    """Synthesizes a distinct second WAV with macOS say for multi-session isolation tests."""
+    if shutil.which("say") is None or shutil.which("ffmpeg") is None:
+        pytest.skip("macOS `say` and `ffmpeg` are required to synthesize the fixture")
+
+    text = "Artificial intelligence brings voice to machines and computers"
+    out_dir = tmp_path_factory.mktemp("stt_fixture_second")
+    aiff_path = out_dir / "speech2.aiff"
+    wav_path = out_dir / "speech2.wav"
+
+    subprocess.run(["say", "-v", "Samantha", "-o", str(aiff_path), text], check=True)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(aiff_path),
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            "-sample_fmt",
+            "s16",
+            str(wav_path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    with wave.open(str(wav_path), "rb") as wav_file:
+        duration_s = wav_file.getnframes() / wav_file.getframerate()
+    if duration_s < 0.5:
+        raise RuntimeError(f"macOS say produced an invalid {duration_s:.3f}s STT fixture")
+    return wav_path, text
+
+
 def read_wav_mono_float32(path: Path) -> tuple[list[float], int]:
     with wave.open(str(path), "rb") as wav_file:
         sample_rate = wav_file.getframerate()

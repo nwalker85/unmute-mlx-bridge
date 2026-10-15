@@ -74,6 +74,7 @@ async def stt_server():
         asr_delay_in_tokens=1,
         authorized_ids=frozenset({"public_token"}),
         log_level="INFO",
+        max_sessions=1,
     )
     server = SttServer(config, bundle_loader=lambda: FakeBundle(), session_cls=FakeSession)
     await server.load_model()
@@ -439,3 +440,151 @@ async def test_loading_rejection_send_ignores_connection_closed():
 
     assert connection.closed is True
     assert server.metrics.stt_rejected_sessions_by_reason.labels(reason="loading")._value.get() == 1
+
+
+# ---------------------------------------------------------------------------
+# Multi-client STT and admission control tests
+# ---------------------------------------------------------------------------
+
+
+async def test_multisession_concurrent_sessions_both_transcribe():
+    """Two concurrent sessions can connect, send audio frames, and receive
+    their respective transcription events independently through the scheduler.
+    """
+    config = SttConfig(
+        host="127.0.0.1",
+        port=0,
+        hf_repo="unused",
+        quantize_bits=None,
+        max_steps=1000,
+        asr_delay_in_tokens=1,
+        authorized_ids=frozenset({"public_token"}),
+        log_level="INFO",
+        max_sessions=4,
+        max_active=2,
+    )
+    server = SttServer(config, bundle_loader=lambda: FakeBundle(), session_cls=FakeSession)
+    await server.load_model()
+    process_request = build_process_request(
+        server.health, server.metrics, PROTOCOL_PATH, config.authorized_ids
+    )
+    async with serve(
+        server.handle_connection, config.host, config.port, process_request=process_request
+    ) as ws_server:
+        port = ws_server.sockets[0].getsockname()[1]
+        async with await _connect(port) as ws1, await _connect(port) as ws2:
+            assert await _recv_message(ws1) == {"type": "Ready"}
+            assert await _recv_message(ws2) == {"type": "Ready"}
+            assert server.metrics.active_sessions._value.get() == 2
+
+            # Both send audio frames
+            await ws1.send(msgpack.packb({"type": "Audio", "pcm": [0.0] * 1920}))
+            await ws2.send(msgpack.packb({"type": "Audio", "pcm": [0.0] * 1920}))
+
+            step1 = await _recv_bounded(ws1)
+            word1 = await _recv_bounded(ws1)
+            assert step1["type"] == "Step"
+            assert word1["type"] == "Word"
+
+            step2 = await _recv_bounded(ws2)
+            word2 = await _recv_bounded(ws2)
+            assert step2["type"] == "Step"
+            assert word2["type"] == "Word"
+
+
+async def test_multisession_max_sessions_admission_rejects_excess():
+    """Session STT_MAX_SESSIONS + 1 gets 'no free channels'; existing sessions
+    are completely unaffected and remain able to transcribe.
+    """
+    max_sess = 3
+    config = SttConfig(
+        host="127.0.0.1",
+        port=0,
+        hf_repo="unused",
+        quantize_bits=None,
+        max_steps=1000,
+        asr_delay_in_tokens=1,
+        authorized_ids=frozenset({"public_token"}),
+        log_level="INFO",
+        max_sessions=max_sess,
+        max_active=3,
+    )
+    server = SttServer(config, bundle_loader=lambda: FakeBundle(), session_cls=FakeSession)
+    await server.load_model()
+    process_request = build_process_request(
+        server.health, server.metrics, PROTOCOL_PATH, config.authorized_ids
+    )
+    async with serve(
+        server.handle_connection, config.host, config.port, process_request=process_request
+    ) as ws_server:
+        port = ws_server.sockets[0].getsockname()[1]
+        conns = []
+        for _ in range(max_sess):
+            c = await _connect(port)
+            assert await _recv_message(c) == {"type": "Ready"}
+            conns.append(c)
+
+        assert server.metrics.active_sessions._value.get() == max_sess
+
+        # Session max_sessions + 1 must be rejected
+        excess = await _connect(port)
+        err = await _recv_bounded(excess)
+        assert err == {"type": "Error", "message": "no free channels"}
+        with pytest.raises(websockets.exceptions.ConnectionClosed):
+            await excess.recv()
+
+        assert server.metrics.rejected_sessions.labels(reason="max_sessions")._value.get() == 1
+
+        # The existing connections remain unaffected
+        await conns[0].send(msgpack.packb({"type": "Audio", "pcm": [0.0] * 1920}))
+        step = await _recv_bounded(conns[0])
+        assert step["type"] == "Step"
+
+        for c in conns:
+            await c.close()
+
+
+async def test_multisession_max_active_admission_rejects_excess_active():
+    """When STT_MAX_ACTIVE sessions are actively stepping, a new session attempting
+    to step is rejected with 'no free channels' under reason='max_active'.
+    """
+    config = SttConfig(
+        host="127.0.0.1",
+        port=0,
+        hf_repo="unused",
+        quantize_bits=None,
+        max_steps=1000,
+        asr_delay_in_tokens=1,
+        authorized_ids=frozenset({"public_token"}),
+        log_level="INFO",
+        max_sessions=4,
+        max_active=1,  # Only 1 session stepping at once
+    )
+    # Slow down FakeSession so session 1 stays stepping
+    class SlowSession(FakeSession):
+        def push_audio(self, pcm: list[float]) -> list[SttStepEvent]:
+            import time
+            time.sleep(0.1)
+            return super().push_audio(pcm)
+
+    server = SttServer(config, bundle_loader=lambda: FakeBundle(), session_cls=SlowSession)
+    await server.load_model()
+    process_request = build_process_request(
+        server.health, server.metrics, PROTOCOL_PATH, config.authorized_ids
+    )
+    async with serve(
+        server.handle_connection, config.host, config.port, process_request=process_request
+    ) as ws_server:
+        port = ws_server.sockets[0].getsockname()[1]
+        async with await _connect(port) as ws1, await _connect(port) as ws2:
+            assert await _recv_message(ws1) == {"type": "Ready"}
+            assert await _recv_message(ws2) == {"type": "Ready"}
+
+            # Send multiple frames to ws1 so it stays actively stepping
+            await ws1.send(msgpack.packb({"type": "Audio", "pcm": [0.0] * 3840}))
+            # ws2 tries to step while ws1 is stepping
+            await ws2.send(msgpack.packb({"type": "Audio", "pcm": [0.0] * 1920}))
+
+            err = await _recv_bounded(ws2)
+            assert err == {"type": "Error", "message": "no free channels"}
+            assert server.metrics.rejected_sessions.labels(reason="max_active")._value.get() == 1
