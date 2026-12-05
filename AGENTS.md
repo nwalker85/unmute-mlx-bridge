@@ -29,6 +29,14 @@ below.
   not a production cutover; those remain separate, both requiring their own
   explicit approval.
 
+## Publication Classification
+
+**Publication classification: open-source project.** The code is licensed
+Apache-2.0 (`LICENSE`); anything added here must be publishable under it. The
+classification describes what the repository may contain, and is independent of
+whether the repository is private or public at any given moment — that is the
+visibility column above.
+
 ## Repository Posture
 
 **Today:**
