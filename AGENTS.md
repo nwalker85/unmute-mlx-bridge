@@ -17,6 +17,14 @@ Some older local clones name the Forgejo remote `origin` and GitHub remote
 `github`. Resolve the actual remote URL before pushing; contributors cloning
 from GitHub will normally have GitHub as `origin`.
 
+## Publication Classification
+
+**Publication classification: open-source project.** The code is licensed
+Apache-2.0 (`LICENSE`); anything added here must be publishable under it. The
+classification describes what the repository may contain, and is independent of
+whether the repository is private or public at any given moment — that is the
+visibility column above.
+
 ## Repository Posture
 
 - Work on a branch or dedicated worktree and open a GitHub pull request.
